@@ -1,0 +1,23 @@
+[Unit]
+Description=Enterprise Demo API
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=epplatformacr.azurecr.io/demo-api:REPLACE_WITH_IMMUTABLE_TAG
+ContainerName=demo-api
+PublishPort=127.0.0.1:8000:8000
+NoNewPrivileges=true
+DropCapability=ALL
+ReadOnly=true
+Tmpfs=/tmp:rw,noexec,nosuid,size=64m
+PidsLimit=100
+Memory=512m
+LogDriver=journald
+
+[Service]
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

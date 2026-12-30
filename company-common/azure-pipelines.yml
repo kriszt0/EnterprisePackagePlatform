@@ -1,0 +1,66 @@
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  name: Linux-Podman-Agents
+
+stages:
+- stage: Validate
+  displayName: Validate package
+  jobs:
+  - job: Tests
+    steps:
+    - script: |
+        set -euo pipefail
+        python3 -m venv .venv
+        . .venv/bin/activate
+        python -m pip install --upgrade pip
+        pip install build pytest ruff
+        ruff check src tests
+        pytest -v
+        python -m build
+      displayName: Lint, test and build
+
+    - publish: dist
+      artifact: python-package
+      displayName: Publish build output
+
+- stage: Publish
+  displayName: Publish package to Azure Artifacts
+  dependsOn: Validate
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: PublishPackage
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.12'
+      displayName: Select Python
+
+    - script: |
+        set -euo pipefail
+        python -m pip install --upgrade pip build twine pytest ruff
+        ruff check src tests
+        pytest -v
+        python -m build
+      displayName: Build package
+
+    - task: TwineAuthenticate@1
+      inputs:
+        artifactFeed: 'EnterprisePackagePlatform/company-python'
+      displayName: Authenticate to Azure Artifacts
+
+    - script: |
+        set -euo pipefail
+        python -m twine upload \
+          -r company-python \
+          --config-file "$(PYPIRC_PATH)" \
+          dist/*
+      displayName: Publish Python distributions

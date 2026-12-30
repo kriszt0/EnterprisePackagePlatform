@@ -1,0 +1,133 @@
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  name: Linux-Podman-Agents
+
+variables:
+  acrName: 'epplatformacr'
+  acrLoginServer: 'epplatformacr.azurecr.io'
+  imageName: 'demo-api'
+  imageTag: '$(Build.BuildId)'
+
+stages:
+- stage: Build
+  displayName: Test, scan and build OCI image
+  jobs:
+  - job: BuildImage
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.12'
+      displayName: Select Python
+
+    - task: PipAuthenticate@1
+      inputs:
+        artifactFeeds: 'EnterprisePackagePlatform/company-python'
+      displayName: Authenticate to private Python feed
+
+    - script: |
+        set -euo pipefail
+        python3 -m venv .venv
+        . .venv/bin/activate
+        python -m pip install --upgrade pip
+        pip install -r requirements-dev.txt
+        pytest -v
+        ruff check app tests
+        bandit -r app
+      displayName: Install dependencies, test and lint
+
+    - script: |
+        set -euo pipefail
+        mkdir -p wheelhouse
+        . .venv/bin/activate
+        pip download -r requirements.txt -d wheelhouse
+      displayName: Download runtime wheels from authenticated feed
+
+    - script: |
+        set -euo pipefail
+        podman build --pull=newer \
+          -f Containerfile \
+          -t "$(acrLoginServer)/$(imageName):$(imageTag)" .
+      displayName: Build OCI image with Podman
+
+    - script: |
+        set -euo pipefail
+        trivy fs \
+          --scanners vuln,misconfig,secret \
+          --severity HIGH,CRITICAL \
+          --exit-code 1 .
+        trivy image \
+          --severity HIGH,CRITICAL \
+          --exit-code 1 \
+          "$(acrLoginServer)/$(imageName):$(imageTag)"
+      displayName: Trivy security scan
+
+    - script: |
+        set -euo pipefail
+        mkdir -p "$(Build.ArtifactStagingDirectory)"
+        trivy image --format cyclonedx \
+          --output "$(Build.ArtifactStagingDirectory)/sbom.cdx.json" \
+          "$(acrLoginServer)/$(imageName):$(imageTag)"
+        podman save \
+          -o "$(Build.ArtifactStagingDirectory)/image.tar" \
+          "$(acrLoginServer)/$(imageName):$(imageTag)"
+      displayName: Generate SBOM and save image archive
+
+    - publish: $(Build.ArtifactStagingDirectory)
+      artifact: release-assets
+      displayName: Publish release assets
+
+- stage: Push
+  displayName: Push image to ACR
+  dependsOn: Build
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: PushImage
+    steps:
+    - task: AzureCLI@2
+      inputs:
+        azureSubscription: 'ACR-Connection'
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+          token="$(az acr login --name "$(acrName)" --expose-token --query accessToken -o tsv)"
+          printf '%s' "$token" | podman login "$(acrLoginServer)" \
+            --username 00000000-0000-0000-0000-000000000000 \
+            --password-stdin
+          podman push "$(acrLoginServer)/$(imageName):$(imageTag)"
+          podman logout "$(acrLoginServer)"
+      displayName: Push with Podman using Entra token
+
+- stage: Deploy
+  displayName: Deploy to production
+  dependsOn: Push
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: DeployProduction
+    displayName: Production deployment
+    environment: production
+    pool:
+      name: Linux-Podman-Agents
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+          - task: SSH@0
+            inputs:
+              sshEndpoint: 'production-linux'
+              runOptions: inline
+              inline: |
+                set -euo pipefail
+                /opt/demo-api-deploy/deploy.sh "$(Build.BuildId)"
+              readyTimeout: '20000'
+            displayName: Deploy and health-check with rollback
